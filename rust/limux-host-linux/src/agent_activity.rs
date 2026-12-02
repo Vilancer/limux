@@ -619,6 +619,154 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// The agent name of a program status report that names no app.
+pub const PROGRAM_STATUS_AGENT: &str = "agent";
+
+/// The longest detail line taken from a program status report, in characters.
+const PROGRAM_STATUS_DETAIL_CHARS: usize = 200;
+
+/// What a program status report (OSC 7501) says its program does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramState {
+    Idle,
+    Working,
+    /// Finished a piece of work the user has not looked at yet.
+    Done,
+    /// Cannot go on until the user does something; [`ProgramStatus::kind`]
+    /// says what.
+    Blocked,
+    /// Failed and stopped.
+    Error,
+    /// Removes the program's record: it is gone.
+    Clear,
+}
+
+/// What a blocked program needs from the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockedKind {
+    None,
+    Permission,
+    Question,
+    Auth,
+}
+
+/// One OSC 7501 event from a terminal, copied out of Ghostty's callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramStatus {
+    /// A program reported its status.
+    Report {
+        state: ProgramState,
+        kind: BlockedKind,
+        id: Option<String>,
+        app: Option<String>,
+        title: Option<String>,
+        msg: Option<String>,
+    },
+    /// The shell's prompt came back (OSC 133): whatever ran has ended.
+    PromptStart,
+}
+
+/// Whether a terminal has a program reporting its status (OSC 7501), so the
+/// end that a shell prompt implies is passed on only there: ordinary prompts
+/// in other terminals must not end an agent that its hooks report on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramStatusGate {
+    reporting: bool,
+}
+
+impl ProgramStatusGate {
+    /// Whether `status` goes on to the tab's agent state. A report does, and
+    /// starts a reporting run unless it clears; a prompt or a clear (also what
+    /// a terminal reset sends) only ends a run that a report started.
+    pub fn pass(&mut self, status: &ProgramStatus) -> bool {
+        match status {
+            ProgramStatus::Report {
+                state: ProgramState::Clear,
+                ..
+            }
+            | ProgramStatus::PromptStart => std::mem::take(&mut self.reporting),
+            ProgramStatus::Report { .. } => {
+                self.reporting = true;
+                true
+            }
+        }
+    }
+}
+
+/// The agent event a program status report means for its tab (`tab_id` is
+/// left empty for the caller to fill).
+pub fn program_status_event(status: &ProgramStatus, at_ms: u64) -> AgentEvent {
+    let ended = |agent: Option<&String>, session_id: Option<&String>| AgentEvent {
+        tab_id: String::new(),
+        agent: agent.map_or_else(|| PROGRAM_STATUS_AGENT.to_string(), Clone::clone),
+        phase: None,
+        session_id: session_id.cloned(),
+        at_ms,
+        detail: None,
+        subagent: false,
+        background: None,
+    };
+    let ProgramStatus::Report {
+        state,
+        kind,
+        id,
+        app,
+        title,
+        msg,
+    } = status
+    else {
+        return ended(None, None);
+    };
+    let line = |text: &Option<String>| text.as_deref().and_then(one_line);
+    let (phase, detail) = match state {
+        ProgramState::Clear => return ended(app.as_ref(), id.as_ref()),
+        ProgramState::Idle | ProgramState::Done => (AgentPhase::Idle, line(title).or(line(msg))),
+        ProgramState::Working => (AgentPhase::Working, line(title).or(line(msg))),
+        ProgramState::Blocked => (
+            if *kind == BlockedKind::Permission {
+                AgentPhase::NeedsApproval
+            } else {
+                AgentPhase::NeedsInput
+            },
+            line(title).or(line(msg)),
+        ),
+        ProgramState::Error => (
+            AgentPhase::Idle,
+            Some(
+                line(msg)
+                    .or(line(title))
+                    .unwrap_or_else(|| "Error".to_string()),
+            ),
+        ),
+    };
+    AgentEvent {
+        tab_id: String::new(),
+        agent: app
+            .as_deref()
+            .map(str::trim)
+            .filter(|app| !app.is_empty())
+            .unwrap_or(PROGRAM_STATUS_AGENT)
+            .to_string(),
+        phase: Some(phase),
+        session_id: id.clone(),
+        at_ms,
+        detail,
+        subagent: false,
+        background: None,
+    }
+}
+
+/// The first non-blank line of `text`, trimmed and capped.
+fn one_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut chars = line.chars();
+    let mut capped: String = chars.by_ref().take(PROGRAM_STATUS_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        capped.push('…');
+    }
+    Some(capped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1375,135 @@ mod tests {
             store.get("t").unwrap().detail.as_deref(),
             Some("Bash: rm hello.txt")
         );
+    }
+
+    fn report(state: ProgramState, kind: BlockedKind) -> ProgramStatus {
+        ProgramStatus::Report {
+            state,
+            kind,
+            id: Some("sync".into()),
+            app: Some("demo".into()),
+            title: None,
+            msg: None,
+        }
+    }
+
+    #[test]
+    fn program_status_reports_map_to_agent_phases() {
+        use AgentPhase::*;
+        use BlockedKind as K;
+        use ProgramState as S;
+        for (state, kind, phase) in [
+            (S::Idle, K::None, Some(Idle)),
+            (S::Working, K::None, Some(Working)),
+            (S::Done, K::None, Some(Idle)),
+            (S::Blocked, K::Permission, Some(NeedsApproval)),
+            (S::Blocked, K::Question, Some(NeedsInput)),
+            (S::Blocked, K::Auth, Some(NeedsInput)),
+            (S::Blocked, K::None, Some(NeedsInput)),
+            (S::Error, K::None, Some(Idle)),
+            (S::Clear, K::None, None),
+        ] {
+            let event = program_status_event(&report(state, kind), 7);
+            assert_eq!(event.phase, phase, "{state:?} {kind:?}");
+            assert_eq!(event.agent, "demo");
+            assert_eq!(event.session_id.as_deref(), Some("sync"));
+            assert_eq!(event.at_ms, 7);
+            assert!(!event.subagent);
+            assert_eq!(event.background, None);
+        }
+        let ended = program_status_event(&ProgramStatus::PromptStart, 9);
+        assert_eq!(
+            (ended.phase, ended.session_id, ended.at_ms),
+            (None, None, 9)
+        );
+    }
+
+    #[test]
+    fn program_status_details_are_one_line() {
+        let with = |state, app: Option<&str>, title: Option<&str>, msg: Option<&str>| {
+            program_status_event(
+                &ProgramStatus::Report {
+                    state,
+                    kind: BlockedKind::None,
+                    id: None,
+                    app: app.map(str::to_string),
+                    title: title.map(str::to_string),
+                    msg: msg.map(str::to_string),
+                },
+                1,
+            )
+        };
+        let working = with(
+            ProgramState::Working,
+            Some("  "),
+            Some("  build\nmore"),
+            Some("m"),
+        );
+        assert_eq!(working.agent, PROGRAM_STATUS_AGENT);
+        assert_eq!(working.session_id, None);
+        assert_eq!(working.detail.as_deref(), Some("build"));
+        let msg_only = with(
+            ProgramState::Working,
+            None,
+            Some(" \n "),
+            Some("\n step 2 "),
+        );
+        assert_eq!(msg_only.detail.as_deref(), Some("step 2"));
+        assert_eq!(with(ProgramState::Idle, None, None, None).detail, None);
+        // An error keeps its message over the title, and says so without one.
+        let error = with(ProgramState::Error, None, Some("sync"), Some("disk full"));
+        assert_eq!(error.detail.as_deref(), Some("disk full"));
+        let bare = with(ProgramState::Error, None, None, None);
+        assert_eq!(bare.detail.as_deref(), Some("Error"));
+        let long = with(ProgramState::Working, None, Some(&"é".repeat(300)), None);
+        let detail = long.detail.unwrap();
+        assert_eq!(detail.chars().count(), PROGRAM_STATUS_DETAIL_CHARS + 1);
+        assert!(detail.ends_with('…'));
+    }
+
+    #[test]
+    fn a_prompt_ends_only_a_program_that_reported() {
+        let mut gate = ProgramStatusGate::default();
+        let working = report(ProgramState::Working, BlockedKind::None);
+        let clear = report(ProgramState::Clear, BlockedKind::None);
+        // An ordinary shell prompt, and the clear a terminal reset sends,
+        // say nothing of an agent its hooks report on.
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+        assert!(!gate.pass(&clear));
+        // A reporting program's run ends at the next prompt, once.
+        assert!(gate.pass(&working));
+        assert!(gate.pass(&report(ProgramState::Idle, BlockedKind::None)));
+        assert!(gate.pass(&ProgramStatus::PromptStart));
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+        // A clear ends the run too.
+        assert!(gate.pass(&working));
+        assert!(gate.pass(&clear));
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+    }
+
+    #[test]
+    fn a_program_status_run_shows_and_ends_in_the_store() {
+        let mut store = ActivityStore::default();
+        let apply = |store: &mut ActivityStore, status: &ProgramStatus, at| {
+            store.apply(AgentEvent {
+                tab_id: "t".into(),
+                ..program_status_event(status, at)
+            })
+        };
+        assert!(apply(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            1
+        ));
+        assert_eq!(store.get("t").unwrap().agent, "demo");
+        assert!(apply(
+            &mut store,
+            &report(ProgramState::Blocked, BlockedKind::Permission),
+            2
+        ));
+        assert_eq!(store.phase("t"), Some(AgentPhase::NeedsApproval));
+        assert!(apply(&mut store, &ProgramStatus::PromptStart, 3));
+        assert_eq!(store.phase("t"), None);
     }
 }

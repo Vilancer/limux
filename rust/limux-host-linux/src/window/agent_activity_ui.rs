@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::agent_activity::{
-    self, ActivityCounts, AgentEvent, AgentPhase, ProjectSignal, GLYPH_UNREAD, GLYPH_WAITING,
-    GLYPH_WORKING,
+    self, program_status_event, ActivityCounts, AgentEvent, AgentPhase, ProgramStatus,
+    ProjectSignal, GLYPH_UNREAD, GLYPH_WAITING, GLYPH_WORKING,
 };
 
 /// How often closed terminals are pruned and open session lists refreshed.
@@ -272,9 +272,26 @@ pub(super) fn handle_agent_activity(
     else {
         return Err(BridgeError::not_found("terminal not found"));
     };
+    let changed = apply_agent_event(state, &tab_id, event);
+    Ok(serde_json::json!({ "tab_id": tab_id, "changed": changed }))
+}
+
+/// A terminal tab's program reported its status (OSC 7501).
+pub(super) fn handle_program_status(state: &State, tab_id: &str, status: &ProgramStatus) {
+    apply_agent_event(
+        state,
+        tab_id,
+        program_status_event(status, agent_activity::now_ms()),
+    );
+}
+
+/// Apply an agent event to a terminal tab and redraw what it changed;
+/// returns whether anything changed.
+fn apply_agent_event(state: &State, tab_id: &str, event: AgentEvent) -> bool {
+    let tab_id = tab_id.to_string();
     // A held, exited terminal has no agent; a late hook must not revive it.
     if pane::terminal_tabs_by_id().get(&tab_id).copied() == Some(true) {
-        return Ok(serde_json::json!({ "tab_id": tab_id, "changed": false }));
+        return false;
     }
     let was_waiting = state
         .borrow()
@@ -297,7 +314,7 @@ pub(super) fn handle_agent_activity(
             announce_waiting(state, &tab_id);
         }
     }
-    Ok(serde_json::json!({ "tab_id": tab_id, "changed": changed }))
+    changed
 }
 
 /// Forget terminals that closed or exited. Returns whether any were dropped.

@@ -136,6 +136,13 @@ events to the host-only `agent.activity` method
   than the tab's last one is dropped) and `detail` (one line such as
   `Bash: cargo test`).
 
+Programs that speak the OSC 7501 program status protocol (which Ghostty
+answers as supported) drive the same state without hooks: Ghostty's
+`GHOSTTY_ACTION_PROGRAM_STATUS` goes through `TerminalCallbacks::on_program_status`
+to `program_status_event` in `agent_activity.rs`, and the next shell prompt
+(OSC 133) ends the program, only in a terminal that reported
+(`ProgramStatusGate`).
+
 The host keeps it per tab in `agent_activity.rs` (pure, table-tested). No hook
 reports an Esc interrupt, a denied permission or a killed agent, so a working
 or waiting tab whose terminal printed nothing for 10 s settles to idle; this

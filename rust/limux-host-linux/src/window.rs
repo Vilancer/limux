@@ -8245,6 +8245,7 @@ pub(crate) fn create_pane_for_workspace(
     let state_for_close = state.clone();
     let state_for_bell = state.clone();
     let state_for_desktop_notification = state.clone();
+    let state_for_program_status = state.clone();
     let state_for_open_url = state.clone();
     let state_for_keybinds = state.clone();
     let state_for_pwd = state.clone();
@@ -8331,6 +8332,14 @@ pub(crate) fn create_pane_for_workspace(
                 });
             },
         ),
+        on_program_status: Box::new(move |status, tab_id| {
+            let state = state_for_program_status.clone();
+            let (status, tab_id) = (status.clone(), tab_id.to_string());
+            // Ghostty's callback is still on the stack: apply it after.
+            glib::idle_add_local_once(move || {
+                agent_activity_ui::handle_program_status(&state, &tab_id, &status);
+            });
+        }),
         on_open_browser_here: Box::new(move |pane_widget| {
             pane::add_browser_tab_to_pane(pane_widget);
         }),
@@ -11034,6 +11043,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -11182,3 +11192,7 @@ mod eager_restore_tests;
 #[cfg(test)]
 #[path = "gui_hook_tests.rs"]
 mod gui_hook_tests;
+
+#[cfg(test)]
+#[path = "program_status_tests.rs"]
+mod program_status_tests;
