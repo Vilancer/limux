@@ -2,8 +2,9 @@ use super::*;
 use crate::agent_activity::{AgentEvent, AgentPhase};
 
 /// A program that reports its status (OSC 7501) shows in the agent sidebar,
-/// and the shell's prompt coming back (OSC 133) ends it; a prompt in a
-/// terminal whose agent only hooks report on changes nothing.
+/// and the shell's prompt coming back (OSC 133) ends it, but leaves a result
+/// until a clear; a prompt or a clear in a terminal whose agent only hooks
+/// report on changes nothing.
 #[test]
 #[ignore = "requires a graphical display and Ghostty resources"]
 fn program_status_reports_drive_the_agent_sidebar() {
@@ -130,8 +131,10 @@ fn program_status_reports_drive_the_agent_sidebar() {
         detail: None,
         subagent: false,
         background: None,
+        source: crate::agent_activity::ActivitySource::Hook,
     }));
     run(r"printf '\033]133;A\007'");
+    run(r"printf '\033]7501;state=clear\033\\'");
     let (entry, _, _) = activity();
     assert_eq!(entry.map(|entry| entry.agent), Some("claude".to_string()));
 
@@ -150,9 +153,9 @@ fn program_status_reports_drive_the_agent_sidebar() {
     assert_eq!(entry.detail.as_deref(), Some("building"));
     assert_eq!((working, waiting), (1, 0));
 
-    // It asks for permission.
+    // It asks for permission: the sidebar shows what it asks, not its title.
     run(
-        r"printf '\033]7501;state=blocked:kind=permission:app=demo:id=job:msg=RGVsZXRlIDMgZmlsZXM/\033\\'",
+        r"printf '\033]7501;state=blocked:kind=permission:app=demo:id=job:title=ZGVwbG95:msg=RGVsZXRlIDMgZmlsZXM/\033\\'",
     );
     let (entry, working, waiting) = activity();
     let entry = entry.unwrap();
@@ -160,11 +163,35 @@ fn program_status_reports_drive_the_agent_sidebar() {
     assert_eq!(entry.detail.as_deref(), Some("Delete 3 files?"));
     assert_eq!((working, waiting), (0, 1));
 
+    // Ten seconds of silence and a key do not answer it: only a report does.
+    let pending = state.borrow().agent_activity.get(&tab_id).unwrap().at_ms;
+    let later = pending + crate::agent_activity::QUIET_AFTER_MS * 2;
+    {
+        let mut s = state.borrow_mut();
+        assert!(!s.agent_activity.answered(&tab_id, pending + 1));
+        assert!(!s
+            .agent_activity
+            .settle_quiet(later, |_| Some(later), |_, _| true));
+    }
+    assert_eq!(activity().2, 1);
+
     // The shell's prompt comes back: the program ended.
     run(r"printf '\033]133;A\007'");
     let (entry, working, waiting) = activity();
     assert_eq!(entry, None);
     assert_eq!((working, waiting), (0, 0));
+
+    // A program that finished stays listed past the prompt, until a clear.
+    run(r"printf '\033]7501;state=done:app=demo:id=job:title=c3luY2Vk\033\\'");
+    run(r"printf '\033]133;A\007'");
+    let (entry, _, _) = activity();
+    let entry = entry.expect("a result stays past the prompt");
+    assert_eq!(
+        (entry.phase, entry.detail.as_deref()),
+        (AgentPhase::Idle, Some("synced"))
+    );
+    run(r"printf '\033]7501;state=clear:id=job\033\\'");
+    assert_eq!(activity().0, None);
 
     let window = state.borrow().window.clone();
     window.close();

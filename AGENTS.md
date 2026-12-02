@@ -141,7 +141,10 @@ answers as supported) drive the same state without hooks: Ghostty's
 `GHOSTTY_ACTION_PROGRAM_STATUS` goes through `TerminalCallbacks::on_program_status`
 to `program_status_event` in `agent_activity.rs`, and the next shell prompt
 (OSC 133) ends the program, only in a terminal that reported
-(`ProgramStatusGate`).
+(`ProgramStatusGate`). Such state is tagged `ActivitySource::Program`: each
+report replaces the last outright, the quiet and keypress guesses below never
+touch it, a prompt or clear never ends hook state, and a prompt leaves a
+`done`/`error` result listed until the next report or a clear.
 
 The host keeps it per tab in `agent_activity.rs` (pure, table-tested). No hook
 reports an Esc interrupt, a denied permission or a killed agent, so a working

@@ -7265,6 +7265,7 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                     detail,
                     subagent,
                     background,
+                    source: crate::agent_activity::ActivitySource::Hook,
                 },
             ));
         }
