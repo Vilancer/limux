@@ -12,9 +12,11 @@ Change shortcuts in **Settings > Keybindings**, or in `~/.config/limux/shortcuts
 | `Ctrl+Alt+Shift+W` | Close workspace |
 | `Ctrl+Alt+1-9` | Switch to workspace 1-8, or last workspace (9) |
 | `Ctrl+Alt+PageDown/Up` | Next or previous workspace |
-| `Ctrl+Alt+O` | Most recent workspace, back to the pane you left |
+| `Ctrl+Alt+O` | Go back to the terminal you used before (press again to return), in any workspace |
 | `Ctrl+Alt+U` | Next unread terminal, across workspaces and collapsed groups |
 | `Ctrl+Alt+Shift+U` | Previous unread terminal |
+| `Ctrl+Alt+P` | Show the terminals waiting for you or unread, and jump to one |
+| `Ctrl+Alt+J` | Go to the next working terminal, in any project or collapsed group |
 | `Ctrl+Alt+M` | Toggle sidebar |
 | `Ctrl+Alt+Shift+M` | Toggle top bar |
 

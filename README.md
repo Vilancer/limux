@@ -108,7 +108,8 @@ Most defaults use `Ctrl+Alt`, so plain `Ctrl` editing keys still reach the progr
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Alt+U` | Next unread terminal |
-| `Ctrl+Alt+O` | Most recent workspace |
+| `Ctrl+Alt+O` | Previous terminal (press again to return) |
+| `Ctrl+Alt+P` | Terminals waiting for you or unread |
 | `Ctrl+Alt+1-9` | Workspace 1-8, or last (9) |
 | `Ctrl+Alt+Shift+N` | New workspace |
 | `Ctrl+Alt+D` / `Ctrl+Alt+Shift+D` | Split right / split down |

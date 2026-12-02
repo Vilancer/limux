@@ -58,7 +58,7 @@ fn hiding_the_sidebar_is_saved_when_it_is_the_first_change() {
 
 #[test]
 #[ignore = "requires an active X11 window and Ghostty resources"]
-fn focusing_a_split_pane_reads_its_tab() {
+fn focusing_a_split_pane_keeps_its_unread_until_typing() {
     let (_temp, state, window) = start("dev.limux.SplitUnreadTest");
     assert!(pump_until(|| window.is_active()));
     let ws_id = state.borrow().workspaces[0].id.clone();
@@ -84,19 +84,19 @@ fn focusing_a_split_pane_reads_its_tab() {
         &state,
         ShortcutCommand::FocusLeft
     ));
-    assert!(
-        pump_until(|| !pane::workspace_has_unread_tabs(&ws_id)),
-        "the focused tab is read"
-    );
-
-    // A tab marked by hand stays unread.
-    find_gl_area(&second).unwrap().grab_focus();
-    let root = state.borrow().workspaces[0].root.clone();
-    assert!(pane::mark_active_tab_manual_unread_in_root(&root));
-    find_gl_area(&first).unwrap().grab_focus();
+    assert!(pump_until(|| crate::terminal::focus_is_within(&first)));
     let settled = std::time::Instant::now() + std::time::Duration::from_millis(300);
     assert!(pump_until(|| std::time::Instant::now() >= settled));
-    assert!(pane::workspace_has_unread_tabs(&ws_id));
+    // Limux reads a tab only when you type in it or mark it read.
+    assert!(
+        pane::workspace_has_unread_tabs(&ws_id),
+        "focusing the split keeps its mark"
+    );
+    pane::simulate_typing_in_tab(&surface.tab_id);
+    assert!(
+        pump_until(|| !pane::workspace_has_unread_tabs(&ws_id)),
+        "typing reads it"
+    );
     window.close();
 }
 
