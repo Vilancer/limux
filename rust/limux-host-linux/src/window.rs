@@ -9019,26 +9019,11 @@ fn record_last_focused_surface_from_window(state: &State, window: &gtk::Window) 
                     note_workspace_pane_focus(&mut app_state, &workspace_id, target.pane_id);
                     note_focused_surface(&mut app_state, target);
                 }
-                read_tab_once_focused(&widget);
                 return;
             }
         }
         focused_widget = widget.parent();
     }
-}
-
-/// Read the active tab of the pane the focus settles in. A split rebuild moves
-/// the focus through other panes first, and they must keep their marks.
-fn read_tab_once_focused(pane_widget: &gtk::Widget) {
-    let pane_widget = pane_widget.downgrade();
-    glib::idle_add_local_once(move || {
-        if let Some(pane_widget) = pane_widget
-            .upgrade()
-            .filter(crate::terminal::focus_is_within)
-        {
-            pane::read_active_tab_in_pane(&pane_widget);
-        }
-    });
 }
 
 fn first_leaf_pane(widget: &gtk::Widget) -> gtk::Widget {

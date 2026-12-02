@@ -375,7 +375,8 @@ impl ControlCommand {
             | Self::TabAction { target, .. }
             | Self::BrowserOpenSplit { target, .. }
             | Self::BrowserAction { target, .. }
-            | Self::CreateNotification { target, .. } => Some(target),
+            | Self::CreateNotification { target, .. }
+            | Self::AgentActivity { target, .. } => Some(target),
             Self::Identify { .. }
             | Self::ActivateWindow { .. }
             | Self::SaveSession { .. }

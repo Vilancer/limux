@@ -502,7 +502,7 @@ for regression in \
   window::pane_close_tests::a_quick_failure_in_a_late_started_terminal_is_held \
   keybind_editor::tests::recording_takes_the_key_before_the_application_shortcut_runs \
   pane::ssh_reconnect_tests::reconnect_preserves_neighbor_keyboard_focus_and_restores_its_own \
-  window::window_state_tests::focusing_a_split_pane_reads_its_tab \
+  window::window_state_tests::focusing_a_split_pane_keeps_its_unread_until_typing \
   window::eager_restore_tests::eager_restore_preserves_live_selection_focus_and_agent_bindings; do
   echo "== regression: $regression under isolated X11 =="
   regression_log="$LOG_DIR/${regression##*::}-x11.txt"
