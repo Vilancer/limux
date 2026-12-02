@@ -102,6 +102,20 @@ pub const GHOSTTY_ACTION_OPEN_URL: c_int = 54;
 pub const GHOSTTY_ACTION_SHOW_CHILD_EXITED: c_int = 55;
 pub const GHOSTTY_ACTION_PROGRAM_STATUS: c_int = 66;
 
+// ghostty_action_program_status_s fields (ghostty_program_status_*_e).
+pub const GHOSTTY_PROGRAM_STATUS_EVENT_REPORT: c_int = 0;
+pub const GHOSTTY_PROGRAM_STATUS_EVENT_PROMPT_START: c_int = 1;
+pub const GHOSTTY_PROGRAM_STATUS_IDLE: c_int = 0;
+pub const GHOSTTY_PROGRAM_STATUS_WORKING: c_int = 1;
+pub const GHOSTTY_PROGRAM_STATUS_DONE: c_int = 2;
+pub const GHOSTTY_PROGRAM_STATUS_BLOCKED: c_int = 3;
+pub const GHOSTTY_PROGRAM_STATUS_ERROR: c_int = 4;
+pub const GHOSTTY_PROGRAM_STATUS_CLEAR: c_int = 5;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_NONE: c_int = 0;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION: c_int = 1;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_QUESTION: c_int = 2;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_AUTH: c_int = 3;
+
 pub type ghostty_action_mouse_shape_e = c_int;
 
 pub const GHOSTTY_MOUSE_SHAPE_DEFAULT: ghostty_action_mouse_shape_e = 0;

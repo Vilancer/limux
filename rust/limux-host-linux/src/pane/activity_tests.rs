@@ -26,6 +26,7 @@ fn pane_callbacks(
         on_close_pane: Box::new(|_| {}),
         on_bell: Box::new(|_, _, _| {}),
         on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+        on_program_status: Box::new(|_, _| {}),
         on_open_browser_here: Box::new(|_| {}),
         on_open_url_in_browser: Box::new(|_, _| {}),
         on_open_keybinds: Box::new(|_| {}),

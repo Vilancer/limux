@@ -61,6 +61,32 @@ impl AgentPhase {
     }
 }
 
+/// Who reports a tab's state, which decides what may be guessed about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivitySource {
+    /// Agent hooks (`agent.activity`), or a plain terminal's own output. No
+    /// hook reports an interrupt, a denial or a kill, so a quiet terminal and
+    /// an answering key fill those in ([`ActivityStore::settle_quiet`],
+    /// [`ActivityStore::answered`]), and hook reports merge.
+    #[default]
+    Hook,
+    /// A program's own status report (OSC 7501) of a passing state (working,
+    /// blocked, idle): explicit, so nothing is guessed and each report
+    /// replaces the last. The shell's prompt coming back ends it. As an end,
+    /// that prompt: it ends only such a passing report.
+    Program,
+    /// A program's report of a result (done, error): like [`Self::Program`],
+    /// but the shell's prompt leaves it listed. As an end, a clear: it ends
+    /// any program report, a result too.
+    ProgramResult,
+}
+
+impl ActivitySource {
+    pub fn is_program(self) -> bool {
+        self != Self::Hook
+    }
+}
+
 /// One normalized hook event for a terminal tab. `phase: None` means the
 /// agent session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +107,8 @@ pub struct AgentEvent {
     /// background (a command it waits on) or a wake-up is scheduled. Known at
     /// the end of a turn; `None` keeps what the tab had (an idle reminder).
     pub background: Option<bool>,
+    /// Hooks, or a program's status report; see [`ActivitySource`].
+    pub source: ActivitySource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +124,8 @@ pub struct SurfaceActivity {
     pub subagent_wait: bool,
     /// Quiet, but it wakes up on its own (see [`AgentEvent::background`]).
     pub background: bool,
+    /// Who reported it: only hook state is guessed at or merged.
+    pub source: ActivitySource,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +143,9 @@ impl ActivityStore {
     ///   from an earlier turn cannot clear a newer state.
     /// - The end of a session only clears the tab when it is that session
     ///   (or either side does not know its session).
+    /// - A program's end (its shell prompt, or a clear) only clears a
+    ///   program's report, never what hooks report; the prompt leaves a
+    ///   result (see [`ActivitySource`]).
     pub fn apply(&mut self, event: AgentEvent) -> bool {
         let current = self.surfaces.get(&event.tab_id);
         // A plain terminal's state is a guess from its output; any agent
@@ -139,7 +172,12 @@ impl ActivityStore {
                         (Some(current), Some(ended)) => current == ended,
                         _ => true,
                     });
-                same_session && self.remove(&event.tab_id, event.at_ms)
+                let ends = current.is_some_and(|current| match event.source {
+                    ActivitySource::Hook => true,
+                    ActivitySource::Program => current.source == ActivitySource::Program,
+                    ActivitySource::ProgramResult => current.source.is_program(),
+                });
+                same_session && ends && self.remove(&event.tab_id, event.at_ms)
             }
             Some(phase) => {
                 // A new session (the old one died without an end hook) starts
@@ -175,8 +213,13 @@ impl ActivityStore {
                 // its PermissionRequest) keeps the wait it joins: its sign (a
                 // question stays a question) and its line. A report with a line
                 // of its own (the next PermissionRequest) replaces it.
+                // A program's report is explicit: it replaces its last one.
+                let hooks = |current: &&SurfaceActivity| {
+                    event.source == ActivitySource::Hook && current.source == ActivitySource::Hook
+                };
                 let waiting = current.filter(|current| {
-                    same_session(current)
+                    hooks(current)
+                        && same_session(current)
                         && current.agent == event.agent
                         && current.phase.is_waiting()
                         && phase.is_waiting()
@@ -204,11 +247,16 @@ impl ActivityStore {
                     current.phase == phase
                         && same_session(current)
                         && current.background == background
+                        && current.source == event.source
                 });
-                let detail = waiting
-                    .and_then(|current| current.detail.clone())
-                    .or(event.detail)
-                    .or_else(|| continued.and_then(|current| current.detail.clone()));
+                let detail = if event.source.is_program() {
+                    event.detail
+                } else {
+                    waiting
+                        .and_then(|current| current.detail.clone())
+                        .or(event.detail)
+                        .or_else(|| continued.and_then(|current| current.detail.clone()))
+                };
                 let since_ms = continued.map_or(event.at_ms, |current| current.since_ms);
                 let next = SurfaceActivity {
                     agent: event.agent,
@@ -219,12 +267,14 @@ impl ActivityStore {
                     detail,
                     subagent_wait,
                     background,
+                    source: event.source,
                 };
                 let changed = current.is_none_or(|current| {
                     current.phase != next.phase
                         || current.agent != next.agent
                         || current.detail != next.detail
                         || current.background != next.background
+                        || current.source != next.source
                 });
                 self.surfaces.insert(event.tab_id, next);
                 changed
@@ -300,6 +350,7 @@ impl ActivityStore {
                         detail: None,
                         subagent_wait: false,
                         background: false,
+                        source: ActivitySource::Hook,
                     },
                 );
                 TerminalChange::Started
@@ -315,14 +366,18 @@ impl ActivityStore {
     }
 
     /// The user answered a permission dialog at `at_ms` (Enter or a digit
-    /// went into the terminal): the agent works again. No hook says so until
+    /// went into the terminal): the agent works again. Hook state only. No hook says so until
     /// the approved tool ends, which can be long. After a deny the agent goes
     /// quiet and `settle_quiet` makes it idle. Returns whether it changed.
     pub fn answered(&mut self, tab_id: &str, at_ms: u64) -> bool {
         let Some(activity) = self.surfaces.get_mut(tab_id) else {
             return false;
         };
-        if activity.phase != AgentPhase::NeedsApproval || at_ms <= activity.at_ms {
+        // A program says itself when it goes on.
+        if activity.phase != AgentPhase::NeedsApproval
+            || activity.source != ActivitySource::Hook
+            || at_ms <= activity.at_ms
+        {
             return false;
         }
         activity.phase = AgentPhase::Working;
@@ -352,6 +407,7 @@ impl ActivityStore {
                 detail: None,
                 subagent_wait: false,
                 background: false,
+                source: ActivitySource::Hook,
             },
         );
         true
@@ -386,6 +442,7 @@ impl ActivityStore {
                 detail,
                 subagent_wait: false,
                 background: false,
+                source: ActivitySource::Hook,
             },
         );
         true
@@ -436,7 +493,8 @@ impl ActivityStore {
     /// gives how long a tab's terminal has had no output, `None` when output
     /// is not tracked (then the tab is left alone). `seen_after(tab, at_ms)`
     /// says whether the tab was on screen after `at_ms`; a waiting tab settles
-    /// only then. Returns whether any changed. A later hook still applies, as
+    /// only then. A program's report is left alone: it says itself when it
+    /// stops. Returns whether any changed. A later hook still applies, as
     /// its time is newer.
     pub fn settle_quiet(
         &mut self,
@@ -448,6 +506,7 @@ impl ActivityStore {
         for (tab_id, activity) in &mut self.surfaces {
             if activity.phase == AgentPhase::Idle
                 || activity.agent == TERMINAL_AGENT
+                || activity.source != ActivitySource::Hook
                 || now_ms.saturating_sub(activity.at_ms) < QUIET_AFTER_MS
                 || (activity.phase.is_waiting() && !seen_after(tab_id, activity.at_ms))
             {
@@ -619,6 +678,179 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// The agent name of a program status report that names no app.
+pub const PROGRAM_STATUS_AGENT: &str = "agent";
+
+/// The longest detail line taken from a program status report, in characters.
+const PROGRAM_STATUS_DETAIL_CHARS: usize = 200;
+
+/// What a program status report (OSC 7501) says its program does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramState {
+    Idle,
+    Working,
+    /// Finished a piece of work the user has not looked at yet.
+    Done,
+    /// Cannot go on until the user does something; [`ProgramStatus::kind`]
+    /// says what.
+    Blocked,
+    /// Failed and stopped.
+    Error,
+    /// Removes the program's record: it is gone.
+    Clear,
+}
+
+/// What a blocked program needs from the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockedKind {
+    None,
+    Permission,
+    Question,
+    Auth,
+}
+
+/// One OSC 7501 event from a terminal, copied out of Ghostty's callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramStatus {
+    /// A program reported its status.
+    Report {
+        state: ProgramState,
+        kind: BlockedKind,
+        id: Option<String>,
+        app: Option<String>,
+        title: Option<String>,
+        msg: Option<String>,
+    },
+    /// The shell's prompt came back (OSC 133): whatever ran has ended.
+    PromptStart,
+}
+
+/// Whether a terminal has a program reporting its status (OSC 7501), so the
+/// end that a shell prompt implies is passed on only there, not on every
+/// prompt of every terminal. The store keeps hook state safe either way: a
+/// program's end never ends what hooks report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramStatusGate {
+    reporting: bool,
+}
+
+impl ProgramStatusGate {
+    /// Whether `status` goes on to the tab's agent state. A report does, and
+    /// starts a reporting run unless it clears; a prompt only ends a run that
+    /// a report started. A clear (also what a terminal reset sends) always
+    /// does, so it can drop a result the prompt left; it does not end the run,
+    /// which may have other ids still going.
+    pub fn pass(&mut self, status: &ProgramStatus) -> bool {
+        match status {
+            ProgramStatus::PromptStart => std::mem::take(&mut self.reporting),
+            ProgramStatus::Report {
+                state: ProgramState::Clear,
+                ..
+            } => true,
+            ProgramStatus::Report { .. } => {
+                self.reporting = true;
+                true
+            }
+        }
+    }
+}
+
+/// The agent event a program status report means for its tab (`tab_id` is
+/// left empty for the caller to fill). A shell prompt ends only a passing
+/// report and a clear any report (see [`ActivitySource`]); neither ends what
+/// hooks report.
+pub fn program_status_event(status: &ProgramStatus, at_ms: u64) -> AgentEvent {
+    let ended = |agent: Option<&String>, session_id: Option<&String>, source| AgentEvent {
+        tab_id: String::new(),
+        agent: agent.map_or_else(|| PROGRAM_STATUS_AGENT.to_string(), Clone::clone),
+        phase: None,
+        session_id: session_id.cloned(),
+        at_ms,
+        detail: None,
+        subagent: false,
+        background: None,
+        source,
+    };
+    let ProgramStatus::Report {
+        state,
+        kind,
+        id,
+        app,
+        title,
+        msg,
+    } = status
+    else {
+        return ended(None, None, ActivitySource::Program);
+    };
+    let line = |text: &Option<String>| text.as_deref().and_then(one_line);
+    let (phase, detail, source) = match state {
+        ProgramState::Clear => {
+            return ended(app.as_ref(), id.as_ref(), ActivitySource::ProgramResult)
+        }
+        ProgramState::Idle => (
+            AgentPhase::Idle,
+            line(title).or(line(msg)),
+            ActivitySource::Program,
+        ),
+        ProgramState::Done => (
+            AgentPhase::Idle,
+            line(title).or(line(msg)),
+            ActivitySource::ProgramResult,
+        ),
+        ProgramState::Working => (
+            AgentPhase::Working,
+            line(title).or(line(msg)),
+            ActivitySource::Program,
+        ),
+        // The message is the request itself; the title only names the program.
+        ProgramState::Blocked => (
+            if *kind == BlockedKind::Permission {
+                AgentPhase::NeedsApproval
+            } else {
+                AgentPhase::NeedsInput
+            },
+            line(msg).or(line(title)),
+            ActivitySource::Program,
+        ),
+        ProgramState::Error => (
+            AgentPhase::Idle,
+            Some(
+                line(msg)
+                    .or(line(title))
+                    .unwrap_or_else(|| "Error".to_string()),
+            ),
+            ActivitySource::ProgramResult,
+        ),
+    };
+    AgentEvent {
+        tab_id: String::new(),
+        agent: app
+            .as_deref()
+            .map(str::trim)
+            .filter(|app| !app.is_empty())
+            .unwrap_or(PROGRAM_STATUS_AGENT)
+            .to_string(),
+        phase: Some(phase),
+        session_id: id.clone(),
+        at_ms,
+        detail,
+        subagent: false,
+        background: None,
+        source,
+    }
+}
+
+/// The first non-blank line of `text`, trimmed and capped.
+fn one_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut chars = line.chars();
+    let mut capped: String = chars.by_ref().take(PROGRAM_STATUS_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        capped.push('…');
+    }
+    Some(capped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +870,7 @@ mod tests {
             detail: None,
             subagent: false,
             background: None,
+            source: ActivitySource::Hook,
         }
     }
 
@@ -1227,5 +1460,325 @@ mod tests {
             store.get("t").unwrap().detail.as_deref(),
             Some("Bash: rm hello.txt")
         );
+    }
+
+    fn report(state: ProgramState, kind: BlockedKind) -> ProgramStatus {
+        ProgramStatus::Report {
+            state,
+            kind,
+            id: Some("sync".into()),
+            app: Some("demo".into()),
+            title: None,
+            msg: None,
+        }
+    }
+
+    /// A report with a title and a message.
+    fn said(state: ProgramState, kind: BlockedKind, title: &str, msg: &str) -> ProgramStatus {
+        ProgramStatus::Report {
+            state,
+            kind,
+            id: Some("sync".into()),
+            app: Some("demo".into()),
+            title: (!title.is_empty()).then(|| title.to_string()),
+            msg: (!msg.is_empty()).then(|| msg.to_string()),
+        }
+    }
+
+    /// Apply a program status event to tab `t`.
+    fn apply_status(store: &mut ActivityStore, status: &ProgramStatus, at_ms: u64) -> bool {
+        store.apply(AgentEvent {
+            tab_id: "t".into(),
+            ..program_status_event(status, at_ms)
+        })
+    }
+
+    #[test]
+    fn program_status_reports_map_to_agent_phases() {
+        use ActivitySource::{Program, ProgramResult};
+        use AgentPhase::*;
+        use BlockedKind as K;
+        use ProgramState as S;
+        for (state, kind, phase, source) in [
+            (S::Idle, K::None, Some(Idle), Program),
+            (S::Working, K::None, Some(Working), Program),
+            (S::Done, K::None, Some(Idle), ProgramResult),
+            (S::Blocked, K::Permission, Some(NeedsApproval), Program),
+            (S::Blocked, K::Question, Some(NeedsInput), Program),
+            (S::Blocked, K::Auth, Some(NeedsInput), Program),
+            (S::Blocked, K::None, Some(NeedsInput), Program),
+            (S::Error, K::None, Some(Idle), ProgramResult),
+            (S::Clear, K::None, None, ProgramResult),
+        ] {
+            let event = program_status_event(&report(state, kind), 7);
+            assert_eq!(event.phase, phase, "{state:?} {kind:?}");
+            assert_eq!(event.source, source, "{state:?} {kind:?}");
+            assert_eq!(event.agent, "demo");
+            assert_eq!(event.session_id.as_deref(), Some("sync"));
+            assert_eq!(event.at_ms, 7);
+            assert!(!event.subagent);
+            assert_eq!(event.background, None);
+        }
+        let ended = program_status_event(&ProgramStatus::PromptStart, 9);
+        assert_eq!(
+            (ended.phase, ended.session_id, ended.at_ms, ended.source),
+            (None, None, 9, Program)
+        );
+    }
+
+    #[test]
+    fn program_status_details_are_one_line() {
+        let with = |state, app: Option<&str>, title: Option<&str>, msg: Option<&str>| {
+            program_status_event(
+                &ProgramStatus::Report {
+                    state,
+                    kind: BlockedKind::None,
+                    id: None,
+                    app: app.map(str::to_string),
+                    title: title.map(str::to_string),
+                    msg: msg.map(str::to_string),
+                },
+                1,
+            )
+        };
+        let working = with(
+            ProgramState::Working,
+            Some("  "),
+            Some("  build\nmore"),
+            Some("m"),
+        );
+        assert_eq!(working.agent, PROGRAM_STATUS_AGENT);
+        assert_eq!(working.session_id, None);
+        assert_eq!(working.detail.as_deref(), Some("build"));
+        let msg_only = with(
+            ProgramState::Working,
+            None,
+            Some(" \n "),
+            Some("\n step 2 "),
+        );
+        assert_eq!(msg_only.detail.as_deref(), Some("step 2"));
+        assert_eq!(with(ProgramState::Idle, None, None, None).detail, None);
+        // Done and idle name the program by its title, like working.
+        let done = with(ProgramState::Done, None, Some("sync"), Some("3 files"));
+        assert_eq!(done.detail.as_deref(), Some("sync"));
+        // A blocked program shows what it asks (the message), else its title.
+        let asks = with(
+            ProgramState::Blocked,
+            None,
+            Some("deploy"),
+            Some("Push to prod?"),
+        );
+        assert_eq!(asks.detail.as_deref(), Some("Push to prod?"));
+        let titled = with(ProgramState::Blocked, None, Some("deploy"), None);
+        assert_eq!(titled.detail.as_deref(), Some("deploy"));
+        // An error keeps its message over the title, and says so without one.
+        let error = with(ProgramState::Error, None, Some("sync"), Some("disk full"));
+        assert_eq!(error.detail.as_deref(), Some("disk full"));
+        let bare = with(ProgramState::Error, None, None, None);
+        assert_eq!(bare.detail.as_deref(), Some("Error"));
+        let long = with(ProgramState::Working, None, Some(&"é".repeat(300)), None);
+        let detail = long.detail.unwrap();
+        assert_eq!(detail.chars().count(), PROGRAM_STATUS_DETAIL_CHARS + 1);
+        assert!(detail.ends_with('…'));
+    }
+
+    #[test]
+    fn a_prompt_ends_only_a_program_that_reported() {
+        let mut gate = ProgramStatusGate::default();
+        let working = report(ProgramState::Working, BlockedKind::None);
+        let clear = report(ProgramState::Clear, BlockedKind::None);
+        // An ordinary shell prompt says nothing of an agent its hooks report
+        // on. A clear (also what a terminal reset sends) always goes on: the
+        // store lets it end only a program's report.
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+        assert!(gate.pass(&clear));
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+        // A reporting program's run ends at the next prompt, once.
+        assert!(gate.pass(&working));
+        assert!(gate.pass(&report(ProgramState::Idle, BlockedKind::None)));
+        assert!(gate.pass(&ProgramStatus::PromptStart));
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+        // A clear of one id leaves the run going: other ids may still work.
+        assert!(gate.pass(&working));
+        assert!(gate.pass(&clear));
+        assert!(gate.pass(&ProgramStatus::PromptStart));
+        assert!(!gate.pass(&ProgramStatus::PromptStart));
+    }
+
+    #[test]
+    fn a_program_status_run_shows_and_ends_in_the_store() {
+        let mut store = ActivityStore::default();
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            1
+        ));
+        assert_eq!(store.get("t").unwrap().agent, "demo");
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Blocked, BlockedKind::Permission),
+            2
+        ));
+        assert_eq!(store.phase("t"), Some(AgentPhase::NeedsApproval));
+        assert!(apply_status(&mut store, &ProgramStatus::PromptStart, 3));
+        assert_eq!(store.phase("t"), None);
+    }
+
+    #[test]
+    fn a_program_report_is_not_guessed_at() {
+        let mut store = ActivityStore::default();
+        apply_status(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            1_000,
+        );
+        // Silent for long: a program that works says so until it stops.
+        assert!(!store.settle_quiet(100_000, |_| Some(90_000), |_, _| true));
+        assert_eq!(store.phase("t"), Some(AgentPhase::Working));
+        // A key does not answer its permission request: its next report does.
+        apply_status(
+            &mut store,
+            &report(ProgramState::Blocked, BlockedKind::Permission),
+            2_000,
+        );
+        assert!(!store.answered("t", 3_000));
+        assert!(!store.settle_quiet(100_000, |_| Some(90_000), |_, _| true));
+        assert_eq!(store.phase("t"), Some(AgentPhase::NeedsApproval));
+        // A hook's state in the same tab is still guessed at.
+        store.apply(event(
+            "t",
+            Some(AgentPhase::NeedsApproval),
+            Some("s"),
+            4_000,
+        ));
+        assert!(store.answered("t", 5_000));
+        assert_eq!(store.phase("t"), Some(AgentPhase::Working));
+        assert!(store.settle_quiet(100_000, |_| Some(90_000), |_, _| true));
+        assert_eq!(store.phase("t"), Some(AgentPhase::Idle));
+    }
+
+    #[test]
+    fn a_program_end_never_ends_what_hooks_report() {
+        let mut store = ActivityStore::default();
+        // A program ran and reported here; later Claude runs, its hooks report.
+        apply_status(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            1,
+        );
+        store.apply(event("t", Some(AgentPhase::Working), Some("claude-1"), 2));
+        // The next prompt, and a clear with or without an id, leave Claude.
+        assert!(!apply_status(&mut store, &ProgramStatus::PromptStart, 3));
+        assert!(!apply_status(
+            &mut store,
+            &report(ProgramState::Clear, BlockedKind::None),
+            4
+        ));
+        let anonymous = ProgramStatus::Report {
+            state: ProgramState::Clear,
+            kind: BlockedKind::None,
+            id: None,
+            app: None,
+            title: None,
+            msg: None,
+        };
+        assert!(!apply_status(&mut store, &anonymous, 5));
+        let current = store.get("t").unwrap();
+        assert_eq!(
+            (current.agent.as_str(), current.phase),
+            ("claude", AgentPhase::Working)
+        );
+        // Its own end hook still ends it.
+        assert!(store.apply(event("t", None, Some("claude-1"), 6)));
+    }
+
+    #[test]
+    fn each_program_report_replaces_the_last() {
+        let mut store = ActivityStore::default();
+        let detail = |store: &ActivityStore| store.get("t").unwrap().detail.clone();
+        apply_status(
+            &mut store,
+            &said(
+                ProgramState::Blocked,
+                BlockedKind::Permission,
+                "",
+                "Delete 3 files?",
+            ),
+            1,
+        );
+        // A question with no message is a question with no line, not the
+        // approval it follows (hook reports merge; a program's do not).
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Blocked, BlockedKind::Question),
+            2
+        ));
+        assert_eq!(store.phase("t"), Some(AgentPhase::NeedsInput));
+        assert_eq!(detail(&store), None);
+        // Working with a line, then without one: the line goes.
+        apply_status(
+            &mut store,
+            &said(ProgramState::Working, BlockedKind::None, "build", ""),
+            3,
+        );
+        assert_eq!(detail(&store).as_deref(), Some("build"));
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            4
+        ));
+        assert_eq!(detail(&store), None);
+        // The same phase keeps its start time.
+        assert_eq!(store.get("t").unwrap().since_ms, 3);
+    }
+
+    #[test]
+    fn a_prompt_leaves_a_result_until_the_next_report_or_clear() {
+        let mut store = ActivityStore::default();
+        // Passing states end at the prompt.
+        for (at, state, kind) in [
+            (1, ProgramState::Working, BlockedKind::None),
+            (3, ProgramState::Idle, BlockedKind::None),
+            (5, ProgramState::Blocked, BlockedKind::Question),
+        ] {
+            assert!(apply_status(&mut store, &report(state, kind), at));
+            assert!(apply_status(
+                &mut store,
+                &ProgramStatus::PromptStart,
+                at + 1
+            ));
+            assert_eq!(store.phase("t"), None, "{state:?}");
+        }
+        // A result stays, with its line.
+        apply_status(
+            &mut store,
+            &said(ProgramState::Error, BlockedKind::None, "sync", "disk full"),
+            7,
+        );
+        assert!(!apply_status(&mut store, &ProgramStatus::PromptStart, 8));
+        let current = store.get("t").unwrap();
+        assert_eq!(current.phase, AgentPhase::Idle);
+        assert_eq!(current.detail.as_deref(), Some("disk full"));
+        // A new run replaces it.
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Working, BlockedKind::None),
+            9
+        ));
+        assert_eq!(store.phase("t"), Some(AgentPhase::Working));
+        apply_status(
+            &mut store,
+            &said(ProgramState::Done, BlockedKind::None, "synced", ""),
+            10,
+        );
+        assert!(!apply_status(&mut store, &ProgramStatus::PromptStart, 11));
+        assert_eq!(store.get("t").unwrap().detail.as_deref(), Some("synced"));
+        // A clear drops it.
+        assert!(apply_status(
+            &mut store,
+            &report(ProgramState::Clear, BlockedKind::None),
+            12
+        ));
+        assert_eq!(store.phase("t"), None);
     }
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use limux_ghostty_sys::*;
 
+use crate::agent_activity::{BlockedKind, ProgramState, ProgramStatus, ProgramStatusGate};
 use crate::app_config::LinkOpenDestination;
 use crate::link_uri;
 use crate::shortcut_config::NormalizedShortcut;
@@ -69,6 +70,7 @@ static EMPTY_CLIPBOARD_TEXT: [u8; 1] = [0];
 type TitleChangedCallback = dyn Fn(&str);
 type PwdChangedCallback = dyn Fn(&str);
 type DesktopNotificationCallback = dyn Fn(&str, &str, bool);
+type ProgramStatusCallback = dyn Fn(&ProgramStatus);
 type BellCallback = dyn Fn(bool);
 type OpenUrlCallback = dyn Fn(&str, LinkOpenRequest);
 type VoidCallback = dyn Fn();
@@ -113,6 +115,9 @@ struct SurfaceEntry {
     on_title_changed: Option<Box<TitleChangedCallback>>,
     on_pwd_changed: Option<Box<PwdChangedCallback>>,
     on_desktop_notification: Option<Box<DesktopNotificationCallback>>,
+    on_program_status: Option<Box<ProgramStatusCallback>>,
+    /// Whether a program here reports its status, so a prompt ends it.
+    program_status_gate: Cell<ProgramStatusGate>,
     on_bell: Option<Box<BellCallback>>,
     on_open_url: Option<Rc<OpenUrlCallback>>,
     on_close: Option<Box<dyn Fn(Option<ChildExit>)>>,
@@ -1814,6 +1819,27 @@ unsafe extern "C" fn ghostty_action_cb(
             }
             true
         }
+        GHOSTTY_ACTION_PROGRAM_STATUS => {
+            if target.tag == GHOSTTY_TARGET_SURFACE {
+                let surface_key = unsafe { target.target.surface } as usize;
+                // The strings are borrowed for this call only: copy them now.
+                if let Some(status) =
+                    unsafe { program_status_from_ffi(&action.action.program_status) }
+                {
+                    SURFACE_MAP.with(|map| {
+                        if let Some(entry) = map.borrow().get(&surface_key) {
+                            let mut gate = entry.program_status_gate.get();
+                            let pass = gate.pass(&status);
+                            entry.program_status_gate.set(gate);
+                            if let (true, Some(cb)) = (pass, &entry.on_program_status) {
+                                cb(&status);
+                            }
+                        }
+                    });
+                }
+            }
+            true
+        }
         GHOSTTY_ACTION_PWD => {
             if target.tag == GHOSTTY_TARGET_SURFACE {
                 let surface_key = unsafe { target.target.surface } as usize;
@@ -2015,6 +2041,57 @@ fn notification_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(complete).into_owned()
 }
 
+/// The longest text kept from one program status field, in bytes (Ghostty's
+/// own limit for the longest one, `msg`).
+const PROGRAM_STATUS_TEXT_BYTES: usize = 2048;
+
+/// Copy a program status report out of Ghostty's callback; `None` for a value
+/// this build does not know.
+///
+/// # Safety
+/// Each string pointer must be null or a NUL-terminated string valid for the
+/// duration of the call, as Ghostty guarantees inside the action callback.
+unsafe fn program_status_from_ffi(raw: &ghostty_action_program_status_s) -> Option<ProgramStatus> {
+    if raw.event == GHOSTTY_PROGRAM_STATUS_EVENT_PROMPT_START {
+        return Some(ProgramStatus::PromptStart);
+    }
+    if raw.event != GHOSTTY_PROGRAM_STATUS_EVENT_REPORT {
+        return None;
+    }
+    let state = match raw.state {
+        GHOSTTY_PROGRAM_STATUS_IDLE => ProgramState::Idle,
+        GHOSTTY_PROGRAM_STATUS_WORKING => ProgramState::Working,
+        GHOSTTY_PROGRAM_STATUS_DONE => ProgramState::Done,
+        GHOSTTY_PROGRAM_STATUS_BLOCKED => ProgramState::Blocked,
+        GHOSTTY_PROGRAM_STATUS_ERROR => ProgramState::Error,
+        GHOSTTY_PROGRAM_STATUS_CLEAR => ProgramState::Clear,
+        _ => return None,
+    };
+    let kind = match raw.kind {
+        GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION => BlockedKind::Permission,
+        GHOSTTY_PROGRAM_STATUS_KIND_QUESTION => BlockedKind::Question,
+        GHOSTTY_PROGRAM_STATUS_KIND_AUTH => BlockedKind::Auth,
+        _ => BlockedKind::None,
+    };
+    let text = |ptr: *const c_char| {
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+        let text = notification_text(&bytes[..bytes.len().min(PROGRAM_STATUS_TEXT_BYTES)]);
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    Some(ProgramStatus::Report {
+        state,
+        kind,
+        id: text(raw.id),
+        app: text(raw.app),
+        title: text(raw.title),
+        msg: text(raw.msg),
+    })
+}
+
 /// Ghostty reports an empty path when a program resets the directory. Limux
 /// keeps the last known directory then, and for a path it cannot save.
 fn reported_pwd(bytes: &[u8]) -> Option<&str> {
@@ -2182,6 +2259,9 @@ pub struct TerminalCallbacks {
     pub on_title_changed: Box<TitleChangedCallback>,
     pub on_pwd_changed: Box<PwdChangedCallback>,
     pub on_desktop_notification: Box<DesktopNotificationCallback>,
+    /// A program reported its status (OSC 7501), or the shell's prompt came
+    /// back after one did.
+    pub on_program_status: Box<ProgramStatusCallback>,
     pub on_bell: Box<BellCallback>,
     pub on_close: Box<dyn Fn(Option<ChildExit>)>,
     pub on_open_url: Box<OpenUrlCallback>,
@@ -2283,6 +2363,7 @@ impl TerminalCallbacks {
             on_title_changed: Box::new(|_| {}),
             on_pwd_changed: Box::new(|_| {}),
             on_desktop_notification: Box::new(|_, _, _| {}),
+            on_program_status: Box::new(|_| {}),
             on_bell: Box::new(|_| {}),
             on_close: Box::new(|_| {}),
             on_open_url: Box::new(|_, _| {}),
@@ -3022,6 +3103,14 @@ pub fn create_terminal(
                                 (callbacks.on_desktop_notification)(title, body, source_focused);
                             }
                         })),
+                        on_program_status: Some(Box::new({
+                            let cb = callbacks.clone();
+                            move |status| {
+                                let callbacks = cb.borrow();
+                                (callbacks.on_program_status)(status);
+                            }
+                        })),
+                        program_status_gate: Cell::new(ProgramStatusGate::default()),
                         on_bell: Some(Box::new({
                             let cb = callbacks.clone();
                             move |source_focused| {

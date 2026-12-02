@@ -260,6 +260,8 @@ type PaneSignalCallback = dyn Fn();
 type PaneBellCallback = dyn Fn(bool, u32, &str);
 type PanePathCallback = dyn Fn(&str);
 type PaneDesktopNotificationCallback = dyn Fn(&str, &str, bool, u32, &str);
+/// A terminal tab's program status (OSC 7501): the status and the tab id.
+type PaneProgramStatusCallback = dyn Fn(&crate::agent_activity::ProgramStatus, &str);
 type PaneEmptyCallback = dyn Fn(&gtk::Widget, PaneEmptyReason);
 /// A terminal process ended while nobody watched it: pane id, tab id, message.
 /// `(pane_id, tab_id, message, failed)`: a held exit nobody saw. `failed`
@@ -291,6 +293,7 @@ pub struct PaneCallbacks {
     pub on_close_pane: Box<PaneWidgetCallback>,
     pub on_bell: Box<PaneBellCallback>,
     pub on_desktop_notification: Box<PaneDesktopNotificationCallback>,
+    pub on_program_status: Box<PaneProgramStatusCallback>,
     pub on_open_browser_here: Box<PaneOpenBrowserHereCallback>,
     pub on_open_url_in_browser: Box<PaneOpenUrlInBrowserCallback>,
     pub on_open_keybinds: Box<PaneWidgetCallback>,
@@ -2105,6 +2108,11 @@ fn make_terminal_callbacks(
             move |title: &str, body: &str, source_focused: bool| {
                 (callbacks.on_desktop_notification)(title, body, source_focused, pane_id, &tab_id);
             }
+        }),
+        on_program_status: Box::new({
+            let callbacks = internals.callbacks.clone();
+            let tab_id = tid_for_notification.clone();
+            move |status| (callbacks.on_program_status)(status, &tab_id)
         }),
         on_bell: Box::new({
             let tab_id = tid_for_notification.clone();
@@ -6246,6 +6254,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -6391,6 +6400,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -6516,6 +6526,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -6648,6 +6659,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -6803,6 +6815,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -6957,6 +6970,7 @@ mod tests {
                 on_close_pane: Box::new(|_| {}),
                 on_bell: Box::new(|_, _, _| {}),
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+                on_program_status: Box::new(|_, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
@@ -7037,6 +7051,7 @@ mod tests {
             on_close_pane: Box::new(|_| {}),
             on_bell: Box::new(|_, _, _| {}),
             on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+            on_program_status: Box::new(|_, _| {}),
             on_open_browser_here: Box::new(|_| {}),
             on_open_url_in_browser: Box::new(|_, _| {}),
             on_open_keybinds: Box::new(|_| {}),
@@ -7140,6 +7155,7 @@ mod tests {
             on_close_pane: Box::new(|_| {}),
             on_bell: Box::new(|_, _, _| {}),
             on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+            on_program_status: Box::new(|_, _| {}),
             on_open_browser_here: Box::new(|_| {}),
             on_open_url_in_browser: Box::new(|_, _| {}),
             on_open_keybinds: Box::new(|_| {}),
